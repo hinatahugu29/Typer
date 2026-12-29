@@ -163,6 +163,13 @@ fn parse_tag_at(s: &str) -> Option<(Option<HtmlTag>, usize)> {
     ))
 }
 
+/// `s` の先頭がHTMLのタグかコメントなら、その長さ（バイト数）と、コメントかどうかを返す。
+/// エディタの色分けに使う
+pub fn tag_len_at(s: &str) -> Option<(usize, bool)> {
+    let (tag, len) = parse_tag_at(s)?;
+    Some((len, tag.is_none()))
+}
+
 /// HTML断片をタグと文字に分ける。タグとして読めない `<` は文字として残す
 fn tokenize(html: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
@@ -1646,7 +1653,7 @@ pub fn lint_html_line(line: &str) -> Vec<String> {
             for (key, val) in css_declarations(style) {
                 if !SUPPORTED_CSS.contains(&key.as_str()) {
                     messages.push(format!(
-                        "<{name}> の style「{key}」には対応していません（使えるもの: color, background-color, font-size, font-family, font-weight, font-style, text-decoration, vertical-align, text-align, line-height, width, margin-left, margin-right, page-break-before）"
+                        "<{name}> の style「{key}」には対応していません（使える指定はマニュアル9.19を参照）"
                     ));
                     continue;
                 }
@@ -1886,7 +1893,12 @@ mod tests {
         );
         std::fs::create_dir_all(&out_dir).unwrap();
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/html-check");
-        let src = std::fs::read_to_string(base.join("sample.md")).unwrap();
+        let src = std::fs::read_to_string(
+            std::env::var("TYPER_SAMPLE")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| base.join("sample.md")),
+        )
+        .unwrap();
         for w in crate::lint::lint_markdown(&src) {
             println!("warning line {}: {}", w.line, w.message);
         }

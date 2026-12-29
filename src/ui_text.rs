@@ -71,6 +71,10 @@ struct HighlightPalette {
     pagebreak_bg: Color32,
     frontmatter_color: Color32,
     table_pipe_color: Color32,
+    /// HTMLのタグ（`<span style="...">` など）
+    html_tag_color: Color32,
+    /// HTMLのコメント（`<!-- メモ -->`）
+    html_comment_color: Color32,
 }
 
 impl HighlightPalette {
@@ -85,6 +89,8 @@ impl HighlightPalette {
                 pagebreak_bg: Color32::from_rgb(66, 50, 26),
                 frontmatter_color: Color32::from_rgb(129, 201, 149),
                 table_pipe_color: Color32::from_rgb(130, 177, 255),
+                html_tag_color: Color32::from_rgb(120, 200, 200),
+                html_comment_color: Color32::from_rgb(140, 145, 150),
             }
         } else {
             Self {
@@ -96,6 +102,8 @@ impl HighlightPalette {
                 pagebreak_bg: Color32::from_rgb(254, 247, 224),
                 frontmatter_color: Color32::from_rgb(13, 101, 45),
                 table_pipe_color: Color32::from_rgb(26, 115, 232),
+                html_tag_color: Color32::from_rgb(0, 121, 107),
+                html_comment_color: Color32::from_rgb(128, 134, 139),
             }
         }
     }
@@ -140,6 +148,19 @@ pub(crate) fn highlight_custom_markdown(text: &str, dark_mode: bool) -> LayoutJo
         color: palette.table_pipe_color,
         ..Default::default()
     };
+    let html = HtmlFormats {
+        tag: TextFormat {
+            font_id: font_id.clone(),
+            color: palette.html_tag_color,
+            ..Default::default()
+        },
+        comment: TextFormat {
+            font_id: font_id.clone(),
+            color: palette.html_comment_color,
+            italics: true,
+            ..Default::default()
+        },
+    };
 
     let mut in_frontmatter = false;
     for (idx, line) in text.split_inclusive('\n').enumerate() {
@@ -171,10 +192,18 @@ pub(crate) fn highlight_custom_markdown(text: &str, dark_mode: bool) -> LayoutJo
                 line,
                 &default_fmt,
                 &attr_fmt,
+                &html,
                 Some(&table_pipe_fmt),
             );
         } else {
-            append_line_with_inline_highlights(&mut job, line, &default_fmt, &attr_fmt, None);
+            append_line_with_inline_highlights(
+                &mut job,
+                line,
+                &default_fmt,
+                &attr_fmt,
+                &html,
+                None,
+            );
         }
     }
 
@@ -185,11 +214,18 @@ pub(crate) fn highlight_custom_markdown(text: &str, dark_mode: bool) -> LayoutJo
     job
 }
 
+/// HTMLのタグ・コメントの書式
+struct HtmlFormats {
+    tag: TextFormat,
+    comment: TextFormat,
+}
+
 fn append_line_with_inline_highlights(
     job: &mut LayoutJob,
     line: &str,
     default_fmt: &TextFormat,
     attr_fmt: &TextFormat,
+    html: &HtmlFormats,
     pipe_fmt: Option<&TextFormat>,
 ) {
     let mut rest = line;
@@ -212,6 +248,14 @@ fn append_line_with_inline_highlights(
                 }
             }
         }
+        if rest.starts_with('<') {
+            if let Some((len, is_comment)) = crate::html_input::tag_len_at(rest) {
+                let fmt = if is_comment { &html.comment } else { &html.tag };
+                job.append(&rest[..len], 0.0, fmt.clone());
+                rest = &rest[len..];
+                continue;
+            }
+        }
         if rest.starts_with('{') {
             if let Some(close_brace) = rest.find('}') {
                 let inner = &rest[1..close_brace];
@@ -227,12 +271,12 @@ fn append_line_with_inline_highlights(
         let first_char_len = rest.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
         let next_pos = if pipe_fmt.is_some() {
             rest[first_char_len..]
-                .find(['|', '[', '{'])
+                .find(['|', '[', '{', '<'])
                 .map(|p| p + first_char_len)
                 .unwrap_or(rest.len())
         } else {
             rest[first_char_len..]
-                .find(['[', '{'])
+                .find(['[', '{', '<'])
                 .map(|p| p + first_char_len)
                 .unwrap_or(rest.len())
         };
@@ -385,5 +429,42 @@ mod tsv_tests {
         let md = tsv_to_markdown_table("a\tb\n1\t2\n").unwrap();
         let doc = crate::parser::parse_document(&md);
         assert!(matches!(doc.blocks[0], crate::model::Block::Table { .. }));
+    }
+}
+
+#[cfg(test)]
+mod html_highlight_tests {
+    use super::*;
+
+    /// 色ごとに区切られた文字列の一覧
+    fn sections(text: &str) -> Vec<(String, Color32)> {
+        let job = highlight_custom_markdown(text, false);
+        job.sections
+            .iter()
+            .map(|s| {
+                (
+                    job.text[s.byte_range.start.0..s.byte_range.end.0].to_string(),
+                    s.format.color,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn html_tags_and_comments_get_their_own_colors() {
+        let palette = HighlightPalette::for_theme(false);
+        let s = sections("H<sub>2</sub>O <!-- メモ --> a < b\n");
+        let tag = |t: &str| (t.to_string(), palette.html_tag_color);
+        assert!(s.contains(&tag("<sub>")));
+        assert!(s.contains(&tag("</sub>")));
+        assert!(s.contains(&("<!-- メモ -->".to_string(), palette.html_comment_color)));
+        // タグではない `<` は本文の色のまま
+        assert!(
+            s.iter()
+                .filter(|(_, c)| *c != palette.default_color)
+                .all(|(t, _)| t.starts_with("<s") || t.starts_with("</") || t.starts_with("<!"))
+        );
+        let joined: String = s.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(joined, "H<sub>2</sub>O <!-- メモ --> a < b\n");
     }
 }
