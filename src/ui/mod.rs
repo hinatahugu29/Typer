@@ -259,6 +259,8 @@ pub struct TyperApp {
 
     /// プレビュー表示倍率（1.0 = 100%）
     zoom: f32,
+    /// 直前のフレームで描いたプレビューの配置（倍率変更時にスクロール位置を保つため）
+    preview_layout: Option<preview::PreviewLayout>,
     /// プレビューをウィンドウ全幅に最大化しているか（エディタは非表示になる）
     preview_maximized: bool,
     /// アウトラインパネルの幅（右端のつまみをドラッグして変更する）
@@ -396,6 +398,7 @@ impl TyperApp {
             last_line_map: SourceLineMap::default(),
             syntax_warnings: Vec::new(),
             zoom: 1.0,
+            preview_layout: None,
             preview_maximized: false,
             outline_width: 220.0,
             preview_headings: Vec::new(),
@@ -929,6 +932,7 @@ mod tests {
             last_line_map: SourceLineMap::default(),
             syntax_warnings: Vec::new(),
             zoom: 1.0,
+            preview_layout: None,
             preview_maximized: false,
             outline_width: 220.0,
             preview_headings: Vec::new(),
