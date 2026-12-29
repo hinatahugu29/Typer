@@ -218,6 +218,8 @@ pub struct InlineStyle {
     pub bg: Option<String>,
     /// 下線を表示するか
     pub underline: bool,
+    /// フォント名（HTMLの `<span style="font-family: ...">` から。例: "Meiryo"）
+    pub font: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -226,6 +228,15 @@ pub enum Inline {
     Strong(Vec<Inline>),
     Emphasis(Vec<Inline>),
     Strikethrough(Vec<Inline>),
+    /// 上付き文字（HTMLの `<sup>`）
+    Superscript(Vec<Inline>),
+    /// 下付き文字（HTMLの `<sub>`）
+    Subscript(Vec<Inline>),
+    /// ルビ（HTMLの `<ruby>漢字<rt>かんじ</rt></ruby>`）。`base` が親文字、`text` が振り仮名
+    Ruby {
+        base: String,
+        text: String,
+    },
     Code(String),
     Styled {
         content: Vec<Inline>,

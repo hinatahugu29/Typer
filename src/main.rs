@@ -2,6 +2,7 @@
 
 mod docx_export;
 mod html_export;
+mod html_input;
 mod lint;
 mod math;
 mod model;

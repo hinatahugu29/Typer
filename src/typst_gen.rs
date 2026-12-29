@@ -693,6 +693,27 @@ fn render_inlines(out: &mut String, inlines: &[Inline], base_dir: Option<&Path>)
                 render_inlines(out, children, base_dir);
                 out.push(']');
             }
+            Inline::Superscript(children) => {
+                out.push_str("#super[");
+                render_inlines(out, children, base_dir);
+                out.push(']');
+            }
+            Inline::Subscript(children) => {
+                out.push_str("#sub[");
+                render_inlines(out, children, base_dir);
+                out.push(']');
+            }
+            Inline::Ruby { base, text } => {
+                // 振り仮名は親文字の上に重ねて置き、行の幅・高さには影響させない
+                // （親文字より長い振り仮名は左右にはみ出す）
+                out.push_str(
+                    "#box[#place(top + center, dy: -0.62em, float: false)[#text(size: 0.5em)[",
+                );
+                escape_typst_text(out, text);
+                out.push_str("]]");
+                escape_typst_text(out, base);
+                out.push(']');
+            }
             Inline::Code(code) => {
                 let escaped = code.replace('\\', "\\\\").replace('"', "\\\"");
                 let _ = write!(
@@ -714,6 +735,10 @@ fn render_inlines(out: &mut String, inlines: &[Inline], base_dir: Option<&Path>)
                 }
                 if let Some(size) = &style.size {
                     params.push(format!("size: {}", sanitize_length(size, "10.5pt")));
+                }
+                if let Some(font) = &style.font {
+                    let escaped = font.replace('\\', "\\\\").replace('"', "\\\"");
+                    params.push(format!("font: \"{escaped}\""));
                 }
 
                 if !params.is_empty() {

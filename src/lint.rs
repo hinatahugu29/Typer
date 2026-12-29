@@ -85,6 +85,9 @@ pub fn lint_markdown(text: &str) -> Vec<SyntaxWarning> {
         for message in check_variables(&without_code, &defined_vars) {
             warn(message);
         }
+        for message in crate::html_input::lint_html_line(&without_code) {
+            warn(message);
+        }
     }
 
     check_table_merges(&crate::parser::parse_document(text).blocks, &mut warnings);

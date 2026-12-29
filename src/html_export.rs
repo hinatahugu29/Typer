@@ -810,6 +810,24 @@ fn render_html_inlines(out: &mut String, inlines: &[Inline], ctx: Ctx<'_>) {
                 render_html_inlines(out, c, ctx);
                 out.push_str("</del>");
             }
+            Inline::Superscript(c) => {
+                out.push_str("<sup>");
+                render_html_inlines(out, c, ctx);
+                out.push_str("</sup>");
+            }
+            Inline::Subscript(c) => {
+                out.push_str("<sub>");
+                render_html_inlines(out, c, ctx);
+                out.push_str("</sub>");
+            }
+            Inline::Ruby { base, text } => {
+                let _ = write!(
+                    out,
+                    "<ruby>{}<rp>(</rp><rt>{}</rt><rp>)</rp></ruby>",
+                    html_escape(base),
+                    html_escape(text)
+                );
+            }
             Inline::Code(code) => {
                 let _ = write!(out, "<code>{}</code>", html_escape(code));
             }
@@ -826,6 +844,12 @@ fn render_html_inlines(out: &mut String, inlines: &[Inline], ctx: Ctx<'_>) {
                 }
                 if style.underline {
                     css.push("text-decoration: underline".to_string());
+                }
+                if let Some(font) = &style.font {
+                    css.push(format!(
+                        "font-family: '{}'",
+                        html_escape(font).replace('\'', "")
+                    ));
                 }
                 // 数式は画像なので周りの文字色を引き継がない。色付けの中では、その色で画像を作る
                 let inner_ctx = Ctx {

@@ -800,6 +800,24 @@ mod tests {
     }
 
     #[test]
+    fn test_html_tags_compile_in_typst() {
+        // HTMLタグから作る上付き・下付き・ルビ・フォント指定・HTMLの表が、Typstで組めること
+        let doc = parse_document(concat!(
+            "H<sub>2</sub>O と 10<sup>3</sup>、<ruby>漢字<rt>かんじ</rt></ruby>を読む。",
+            "<span style=\"font-family: 'Yu Gothic'; color: navy; font-size: 14px\">游ゴシック</span>",
+            "と<mark>蛍光ペン</mark>\n\n",
+            "<div align=\"center\">\n\n中央の段落\n\n</div>\n\n",
+            "<table><tr><th colspan=\"2\">見出し</th></tr><tr><td rowspan=\"2\">結合</td><td>a</td></tr><tr><td>b</td></tr></table>\n",
+        ));
+        let pdf = TypstEngine::new()
+            .export_pdf(&generate_typst_source(&doc))
+            .expect("HTMLタグを含む文書はコンパイルできるはず");
+        if let Ok(path) = std::env::var("TYPER_HTML_TAGS_PDF") {
+            std::fs::write(path, &pdf).unwrap();
+        }
+    }
+
+    #[test]
     fn test_pdf_document_title_with_quotes_and_backslash_compiles() {
         let doc = parse_document("---\ntitle: 報告 \"案\" C:\\temp\n---\n\n本文\n");
         let code = generate_typst_source(&doc);

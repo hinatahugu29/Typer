@@ -90,16 +90,23 @@ pub fn parse_document(input: &str) -> Document {
 
     let mut in_table: Option<TableState> = None;
 
+    // HTMLブロック（`<div>` で始まる行など）の中身と、その開始行
+    let mut html_block: Option<(String, usize)> = None;
+
     for (event, range) in parser.into_offset_iter() {
         match event {
             Event::Start(tag) => {
                 // リスト項目の地の文（空行なしのリストでは段落で囲まれない）は、
                 // 項目内で次のブロックが始まる前に項目の本文として確定させる
                 if is_block_tag(&tag) {
+                    unwind_html_inlines(&mut inline_stack, &mut current_inlines);
                     flush_tight_item_text(&mut stack, &mut blocks, &mut current_inlines);
                 }
                 let line = locator.line_at(range.start);
                 match tag {
+                    Tag::HtmlBlock => {
+                        html_block = Some((String::new(), line));
+                    }
                     Tag::Heading { level, .. } => {
                         in_heading = Some(heading_level_to_u8(level));
                         text_block_line = Some(line);
@@ -218,180 +225,213 @@ pub fn parse_document(input: &str) -> Document {
                     _ => {}
                 }
             }
-            Event::End(tag_end) => match tag_end {
-                TagEnd::Heading(_) => {
-                    if let Some(level) = in_heading.take() {
-                        let content = expand_custom_inlines(std::mem::take(&mut current_inlines));
+            Event::End(tag_end) => {
+                // 閉じ忘れの行内HTMLタグは、段落・見出し・セルの終わり、
+                // またはそれを含むMarkdownの書式（`**...**` など）の終わりで閉じる
+                unwind_html_inlines(&mut inline_stack, &mut current_inlines);
+                match tag_end {
+                    TagEnd::HtmlBlock => {
+                        if let Some((html, line)) = html_block.take() {
+                            let container_attrs = std::mem::take(&mut pending_attrs);
+                            for item in crate::html_input::parse_block_fragment(&html) {
+                                handle_html_fragment_item(
+                                    item,
+                                    line,
+                                    &container_attrs,
+                                    &mut stack,
+                                    &mut blocks,
+                                    &mut footnote_defs,
+                                );
+                            }
+                        }
+                    }
+                    TagEnd::Heading(_) => {
+                        if let Some(level) = in_heading.take() {
+                            let content =
+                                expand_custom_inlines(std::mem::take(&mut current_inlines));
+                            let mut attrs = std::mem::take(&mut pending_attrs);
+                            attrs.source_line = text_block_line.take();
+                            let block = Block::Heading {
+                                level,
+                                content,
+                                attrs,
+                            };
+                            emit_block(&mut stack, &mut blocks, block);
+                        }
+                    }
+                    TagEnd::Paragraph => {
+                        let raw_inlines = std::mem::take(&mut current_inlines);
+                        // マーカー段落かどうか判定
+                        if let Some(single_text) = as_single_plain_text(&raw_inlines) {
+                            let trimmed = single_text.trim();
+                            if trimmed == PAGEBREAK_MARKER {
+                                pending_attrs = BlockAttributes::default();
+                                emit_block(&mut stack, &mut blocks, Block::PageBreak);
+                                continue;
+                            }
+                            if trimmed == TOC_MARKER {
+                                pending_attrs = BlockAttributes::default();
+                                emit_block(&mut stack, &mut blocks, Block::TableOfContents);
+                                continue;
+                            }
+                            if let Some(attr_str) = trimmed
+                                .strip_prefix(ATTR_MARKER_PREFIX)
+                                .and_then(|s| s.strip_suffix(ATTR_MARKER_SUFFIX))
+                            {
+                                parse_block_attributes_into(attr_str, &mut pending_attrs);
+                                continue;
+                            }
+                            if let Some(height) = trimmed
+                                .strip_prefix(SPACE_MARKER_PREFIX)
+                                .and_then(|s| s.strip_suffix(SPACE_MARKER_SUFFIX))
+                            {
+                                emit_block(
+                                    &mut stack,
+                                    &mut blocks,
+                                    Block::Spacer {
+                                        height: height.to_string(),
+                                    },
+                                );
+                                continue;
+                            }
+                            if let Some(count_str) = trimmed
+                                .strip_prefix(COLUMNS_START_MARKER_PREFIX)
+                                .and_then(|s| s.strip_suffix(COLUMNS_START_MARKER_SUFFIX))
+                            {
+                                let count = count_str.parse::<u8>().unwrap_or(2).clamp(2, 4);
+                                stack.push(Frame::Columns {
+                                    count,
+                                    blocks: Vec::new(),
+                                });
+                                continue;
+                            }
+                            if trimmed == COLUMNS_END_MARKER {
+                                // 段組みは、いま一番内側で開いているものだけを閉じる
+                                // （引用の中など、段組みの外側で書かれた終了指定は無視する）
+                                if matches!(stack.last(), Some(Frame::Columns { .. })) {
+                                    close_top_frame(&mut stack, &mut blocks, &mut footnote_defs);
+                                }
+                                continue;
+                            }
+                        }
+
+                        let content = expand_custom_inlines(raw_inlines);
                         let mut attrs = std::mem::take(&mut pending_attrs);
                         attrs.source_line = text_block_line.take();
-                        let block = Block::Heading {
-                            level,
-                            content,
-                            attrs,
-                        };
+                        let block = Block::Paragraph { content, attrs };
                         emit_block(&mut stack, &mut blocks, block);
                     }
-                }
-                TagEnd::Paragraph => {
-                    let raw_inlines = std::mem::take(&mut current_inlines);
-                    // マーカー段落かどうか判定
-                    if let Some(single_text) = as_single_plain_text(&raw_inlines) {
-                        let trimmed = single_text.trim();
-                        if trimmed == PAGEBREAK_MARKER {
-                            pending_attrs = BlockAttributes::default();
-                            emit_block(&mut stack, &mut blocks, Block::PageBreak);
-                            continue;
+                    TagEnd::BlockQuote(_) => {
+                        close_through(&mut stack, &mut blocks, &mut footnote_defs, |f| {
+                            matches!(f, Frame::Quote { .. })
+                        });
+                    }
+                    TagEnd::Item => {
+                        flush_tight_item_text(&mut stack, &mut blocks, &mut current_inlines);
+                        close_through(&mut stack, &mut blocks, &mut footnote_defs, |f| {
+                            matches!(f, Frame::Item(_))
+                        });
+                    }
+                    TagEnd::List(_) => {
+                        close_through(&mut stack, &mut blocks, &mut footnote_defs, |f| {
+                            matches!(f, Frame::List { .. })
+                        });
+                    }
+                    TagEnd::FootnoteDefinition => {
+                        close_through(&mut stack, &mut blocks, &mut footnote_defs, |f| {
+                            matches!(f, Frame::Footnote { .. })
+                        });
+                    }
+                    TagEnd::CodeBlock => {
+                        if let Some((lang, attrs)) = in_code_block.take() {
+                            let code = std::mem::take(&mut code_buffer);
+                            let block = if lang.as_deref() == Some("typst") {
+                                Block::RawTypst { code, attrs }
+                            } else {
+                                Block::CodeBlock { lang, code, attrs }
+                            };
+                            emit_block(&mut stack, &mut blocks, block);
                         }
-                        if trimmed == TOC_MARKER {
-                            pending_attrs = BlockAttributes::default();
-                            emit_block(&mut stack, &mut blocks, Block::TableOfContents);
-                            continue;
+                    }
+                    TagEnd::TableCell => {
+                        if let Some(t) = &mut in_table {
+                            let cell_inlines =
+                                expand_custom_inlines(std::mem::take(&mut current_inlines));
+                            t.current_row.push(cell_inlines);
                         }
-                        if let Some(attr_str) = trimmed
-                            .strip_prefix(ATTR_MARKER_PREFIX)
-                            .and_then(|s| s.strip_suffix(ATTR_MARKER_SUFFIX))
-                        {
-                            parse_block_attributes_into(attr_str, &mut pending_attrs);
-                            continue;
+                    }
+                    TagEnd::TableHead => {
+                        if let Some(t) = &mut in_table {
+                            t.headers = std::mem::take(&mut t.current_row);
+                            t.merges.header = std::mem::take(&mut t.current_merges);
+                            t.in_header = false;
                         }
-                        if let Some(height) = trimmed
-                            .strip_prefix(SPACE_MARKER_PREFIX)
-                            .and_then(|s| s.strip_suffix(SPACE_MARKER_SUFFIX))
-                        {
-                            emit_block(
-                                &mut stack,
-                                &mut blocks,
-                                Block::Spacer {
-                                    height: height.to_string(),
-                                },
-                            );
-                            continue;
-                        }
-                        if let Some(count_str) = trimmed
-                            .strip_prefix(COLUMNS_START_MARKER_PREFIX)
-                            .and_then(|s| s.strip_suffix(COLUMNS_START_MARKER_SUFFIX))
-                        {
-                            let count = count_str.parse::<u8>().unwrap_or(2).clamp(2, 4);
-                            stack.push(Frame::Columns {
-                                count,
-                                blocks: Vec::new(),
-                            });
-                            continue;
-                        }
-                        if trimmed == COLUMNS_END_MARKER {
-                            // 段組みは、いま一番内側で開いているものだけを閉じる
-                            // （引用の中など、段組みの外側で書かれた終了指定は無視する）
-                            if matches!(stack.last(), Some(Frame::Columns { .. })) {
-                                close_top_frame(&mut stack, &mut blocks, &mut footnote_defs);
+                    }
+                    TagEnd::TableRow => {
+                        if let Some(t) = &mut in_table {
+                            let row = std::mem::take(&mut t.current_row);
+                            let merges = std::mem::take(&mut t.current_merges);
+                            if !row.is_empty() {
+                                t.rows.push(row);
+                                t.merges.rows.push(merges);
                             }
-                            continue;
                         }
                     }
-
-                    let content = expand_custom_inlines(raw_inlines);
-                    let mut attrs = std::mem::take(&mut pending_attrs);
-                    attrs.source_line = text_block_line.take();
-                    let block = Block::Paragraph { content, attrs };
-                    emit_block(&mut stack, &mut blocks, block);
-                }
-                TagEnd::BlockQuote(_) => {
-                    close_through(&mut stack, &mut blocks, &mut footnote_defs, |f| {
-                        matches!(f, Frame::Quote { .. })
-                    });
-                }
-                TagEnd::Item => {
-                    flush_tight_item_text(&mut stack, &mut blocks, &mut current_inlines);
-                    close_through(&mut stack, &mut blocks, &mut footnote_defs, |f| {
-                        matches!(f, Frame::Item(_))
-                    });
-                }
-                TagEnd::List(_) => {
-                    close_through(&mut stack, &mut blocks, &mut footnote_defs, |f| {
-                        matches!(f, Frame::List { .. })
-                    });
-                }
-                TagEnd::FootnoteDefinition => {
-                    close_through(&mut stack, &mut blocks, &mut footnote_defs, |f| {
-                        matches!(f, Frame::Footnote { .. })
-                    });
-                }
-                TagEnd::CodeBlock => {
-                    if let Some((lang, attrs)) = in_code_block.take() {
-                        let code = std::mem::take(&mut code_buffer);
-                        let block = if lang.as_deref() == Some("typst") {
-                            Block::RawTypst { code, attrs }
-                        } else {
-                            Block::CodeBlock { lang, code, attrs }
-                        };
-                        emit_block(&mut stack, &mut blocks, block);
-                    }
-                }
-                TagEnd::TableCell => {
-                    if let Some(t) = &mut in_table {
-                        let cell_inlines =
-                            expand_custom_inlines(std::mem::take(&mut current_inlines));
-                        t.current_row.push(cell_inlines);
-                    }
-                }
-                TagEnd::TableHead => {
-                    if let Some(t) = &mut in_table {
-                        t.headers = std::mem::take(&mut t.current_row);
-                        t.merges.header = std::mem::take(&mut t.current_merges);
-                        t.in_header = false;
-                    }
-                }
-                TagEnd::TableRow => {
-                    if let Some(t) = &mut in_table {
-                        let row = std::mem::take(&mut t.current_row);
-                        let merges = std::mem::take(&mut t.current_merges);
-                        if !row.is_empty() {
-                            t.rows.push(row);
-                            t.merges.rows.push(merges);
+                    TagEnd::Table => {
+                        if let Some(t) = in_table.take() {
+                            let block = Block::Table {
+                                headers: t.headers,
+                                alignments: t.alignments,
+                                rows: t.rows,
+                                attrs: t.attrs,
+                                merges: t.merges,
+                            };
+                            emit_block(&mut stack, &mut blocks, block);
                         }
                     }
-                }
-                TagEnd::Table => {
-                    if let Some(t) = in_table.take() {
-                        let block = Block::Table {
-                            headers: t.headers,
-                            alignments: t.alignments,
-                            rows: t.rows,
-                            attrs: t.attrs,
-                            merges: t.merges,
-                        };
-                        emit_block(&mut stack, &mut blocks, block);
-                    }
-                }
-                TagEnd::Strong
-                | TagEnd::Emphasis
-                | TagEnd::Strikethrough
-                | TagEnd::Link
-                | TagEnd::Image => {
-                    if let Some((container, mut parent_inlines)) = inline_stack.pop() {
-                        let inner = expand_custom_inlines(std::mem::take(&mut current_inlines));
-                        let wrapped = match container {
-                            InlineContainer::Strong => Inline::Strong(inner),
-                            InlineContainer::Emphasis => Inline::Emphasis(inner),
-                            InlineContainer::Strikethrough => Inline::Strikethrough(inner),
-                            InlineContainer::Link(url) => Inline::Link { text: inner, url },
-                            InlineContainer::Image(url) => {
-                                let alt = inlines_to_plain_text(&inner);
-                                Inline::Image {
-                                    alt,
-                                    url,
-                                    width: None,
-                                    float: false,
-                                    offset_x: None,
-                                    offset_y: None,
+                    TagEnd::Strong
+                    | TagEnd::Emphasis
+                    | TagEnd::Strikethrough
+                    | TagEnd::Link
+                    | TagEnd::Image => {
+                        if let Some((container, mut parent_inlines)) = inline_stack.pop() {
+                            let inner = expand_custom_inlines(std::mem::take(&mut current_inlines));
+                            let wrapped = match container {
+                                InlineContainer::Strong => Inline::Strong(inner),
+                                InlineContainer::Emphasis => Inline::Emphasis(inner),
+                                InlineContainer::Strikethrough => Inline::Strikethrough(inner),
+                                InlineContainer::Link(url) => Inline::Link { text: inner, url },
+                                InlineContainer::Image(url) => {
+                                    let alt = inlines_to_plain_text(&inner);
+                                    Inline::Image {
+                                        alt,
+                                        url,
+                                        width: None,
+                                        float: false,
+                                        offset_x: None,
+                                        offset_y: None,
+                                    }
                                 }
-                            }
-                        };
-                        parent_inlines.push(wrapped);
-                        current_inlines = parent_inlines;
+                                // 行内HTMLはこの終わりのイベントの手前ですべて閉じているため、ここには来ない
+                                InlineContainer::Html(_, kind) => {
+                                    parent_inlines
+                                        .extend(crate::html_input::wrap_inline(kind, inner));
+                                    current_inlines = parent_inlines;
+                                    continue;
+                                }
+                            };
+                            parent_inlines.push(wrapped);
+                            current_inlines = parent_inlines;
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
+            Event::Html(html) => {
+                if let Some((buf, _)) = &mut html_block {
+                    buf.push_str(&html);
+                }
+            }
             Event::Text(text) => {
                 if in_code_block.is_some() {
                     code_buffer.push_str(&text);
@@ -419,10 +459,19 @@ pub fn parse_document(input: &str) -> Document {
                 current_inlines.push(Inline::HardBreak);
             }
             Event::InlineHtml(html) => {
-                // 表のセルなど1行でしか書けない箇所向けに、`<br>` をハードブレイクとして扱う
-                // （物理行をまたげる `\` 改行の代替として使える）
-                if is_br_tag(&html) {
-                    current_inlines.push(Inline::HardBreak);
+                // `<br>` は表のセルなど1行でしか書けない箇所での改行にも使える
+                // （物理行をまたげる `\` 改行の代替）
+                use crate::html_input::{InlineHtml, classify_inline_html};
+                match classify_inline_html(&html) {
+                    InlineHtml::Void(inline) => current_inlines.push(inline),
+                    InlineHtml::Open { name, kind } => {
+                        let prev = std::mem::take(&mut current_inlines);
+                        inline_stack.push((InlineContainer::Html(name, kind), prev));
+                    }
+                    InlineHtml::Close(name) => {
+                        close_html_inline(&mut inline_stack, &mut current_inlines, &name);
+                    }
+                    InlineHtml::Ignore => {}
                 }
             }
             Event::TaskListMarker(checked) => {
@@ -438,7 +487,6 @@ pub fn parse_document(input: &str) -> Document {
                 pending_attrs = BlockAttributes::default();
                 emit_block(&mut stack, &mut blocks, Block::HorizontalRule);
             }
-            _ => {}
         }
     }
 
@@ -480,6 +528,14 @@ enum Frame {
         label: String,
         blocks: Vec<Block>,
     },
+    /// 閉じタグが後のHTMLブロックにある `<div align="center">` などの入れ物
+    Html {
+        name: String,
+        attrs: BlockAttributes,
+        /// `<blockquote>`：中身を引用ブロックとしてまとめる
+        quote: bool,
+        blocks: Vec<Block>,
+    },
 }
 
 /// 完成したブロックを、いま開いている一番内側の入れ物へ追加する
@@ -487,7 +543,8 @@ fn emit_block(stack: &mut [Frame], blocks: &mut Vec<Block>, block: Block) {
     match stack.last_mut() {
         Some(Frame::Quote { blocks: b, .. })
         | Some(Frame::Columns { blocks: b, .. })
-        | Some(Frame::Footnote { blocks: b, .. }) => b.push(block),
+        | Some(Frame::Footnote { blocks: b, .. })
+        | Some(Frame::Html { blocks: b, .. }) => b.push(block),
         Some(Frame::Item(item)) => {
             // 項目の最初の段落はその項目の本文、2つ目以降のブロックは子として持つ
             match block {
@@ -554,6 +611,20 @@ fn close_top_frame(
         }
         Frame::Footnote { label, blocks: b } => {
             footnote_defs.entry(label).or_insert(b);
+        }
+        Frame::Html {
+            attrs,
+            quote: true,
+            blocks: b,
+            ..
+        } => emit_block(stack, blocks, Block::BlockQuote { blocks: b, attrs }),
+        Frame::Html {
+            attrs, blocks: b, ..
+        } => {
+            for mut block in b {
+                crate::html_input::apply_container_attrs(&mut block, &attrs);
+                emit_block(stack, blocks, block);
+            }
         }
     }
 }
@@ -662,6 +733,8 @@ fn resolve_footnotes_in_inlines(
             Inline::Strong(c)
             | Inline::Emphasis(c)
             | Inline::Strikethrough(c)
+            | Inline::Superscript(c)
+            | Inline::Subscript(c)
             | Inline::Styled { content: c, .. }
             | Inline::Link { text: c, .. } => resolve_footnotes_in_inlines(c, defs, ids),
             _ => {}
@@ -676,6 +749,8 @@ fn unresolve_footnote_refs(inlines: &mut [Inline]) {
             Inline::Strong(c)
             | Inline::Emphasis(c)
             | Inline::Strikethrough(c)
+            | Inline::Superscript(c)
+            | Inline::Subscript(c)
             | Inline::Styled { content: c, .. }
             | Inline::Link { text: c, .. }
             | Inline::Footnote { content: c, .. } => unresolve_footnote_refs(c),
@@ -864,9 +939,12 @@ pub(crate) fn inlines_to_plain_text(inlines: &[Inline]) -> String {
             Inline::Strong(c)
             | Inline::Emphasis(c)
             | Inline::Strikethrough(c)
+            | Inline::Superscript(c)
+            | Inline::Subscript(c)
             | Inline::Styled { content: c, .. }
             | Inline::Link { text: c, .. } => s.push_str(&inlines_to_plain_text(c)),
             Inline::Image { alt, .. } => s.push_str(alt),
+            Inline::Ruby { base, .. } => s.push_str(base),
             Inline::Footnote { .. } | Inline::FootnoteRef(_) => {}
             Inline::SoftBreak | Inline::HardBreak => s.push(' '),
         }
@@ -880,6 +958,97 @@ enum InlineContainer {
     Strikethrough,
     Link(String),
     Image(String),
+    /// 段落の中に書かれたHTMLの開始タグ（タグ名と効果）
+    Html(String, crate::html_input::InlineKind),
+}
+
+/// いちばん上に積まれたHTMLの行内タグを1つ閉じ、中身に効果を付けて1つ外側へ戻す
+fn pop_html_inline(
+    inline_stack: &mut Vec<(InlineContainer, Vec<Inline>)>,
+    current: &mut Vec<Inline>,
+) -> bool {
+    if !matches!(inline_stack.last(), Some((InlineContainer::Html(..), _))) {
+        return false;
+    }
+    let Some((InlineContainer::Html(_, kind), mut parent)) = inline_stack.pop() else {
+        return false;
+    };
+    let inner = expand_custom_inlines(std::mem::take(current));
+    parent.extend(crate::html_input::wrap_inline(kind, inner));
+    *current = parent;
+    true
+}
+
+/// 閉じ忘れのHTMLの行内タグを、すべて閉じる（Markdownの書式の内側にあるものだけ）
+fn unwind_html_inlines(
+    inline_stack: &mut Vec<(InlineContainer, Vec<Inline>)>,
+    current: &mut Vec<Inline>,
+) {
+    while pop_html_inline(inline_stack, current) {}
+}
+
+/// `</name>` に対応する開始タグまで閉じる。対応する開始タグがなければ何もしない
+fn close_html_inline(
+    inline_stack: &mut Vec<(InlineContainer, Vec<Inline>)>,
+    current: &mut Vec<Inline>,
+    name: &str,
+) {
+    let found = inline_stack
+        .iter()
+        .rev()
+        .take_while(|(c, _)| matches!(c, InlineContainer::Html(..)))
+        .position(|(c, _)| matches!(c, InlineContainer::Html(n, _) if n == name));
+    if let Some(depth) = found {
+        for _ in 0..=depth {
+            pop_html_inline(inline_stack, current);
+        }
+    }
+}
+
+/// HTMLブロックを読んだ結果の1項目を、文書のブロックの入れ子に反映する
+fn handle_html_fragment_item(
+    item: crate::html_input::FragmentItem,
+    line: usize,
+    container_attrs: &BlockAttributes,
+    stack: &mut Vec<Frame>,
+    blocks: &mut Vec<Block>,
+    footnote_defs: &mut std::collections::HashMap<String, Vec<Block>>,
+) {
+    use crate::html_input::{FragmentItem, apply_container_attrs, block_attrs_mut};
+    match item {
+        FragmentItem::Block(mut block) => {
+            // 直前の属性行（`{align: right}`）は、HTMLの指定より優先する
+            if let Some(attrs) = block_attrs_mut(&mut block) {
+                let own = std::mem::take(attrs);
+                *attrs = container_attrs.clone();
+                attrs.source_line = None;
+                apply_container_attrs(&mut block, &own);
+            }
+            if let Some(attrs) = block_attrs_mut(&mut block) {
+                attrs.source_line.get_or_insert(line);
+            }
+            emit_block(stack, blocks, block);
+        }
+        FragmentItem::PageBreak => emit_block(stack, blocks, Block::PageBreak),
+        FragmentItem::Open { name, attrs, quote } => {
+            let mut attrs = attrs;
+            attrs.source_line = Some(line);
+            stack.push(Frame::Html {
+                name,
+                attrs,
+                quote,
+                blocks: Vec::new(),
+            });
+        }
+        FragmentItem::Close(name) => {
+            close_through(
+                stack,
+                blocks,
+                footnote_defs,
+                |f| matches!(f, Frame::Html { name: n, .. } if *n == name),
+            );
+        }
+    }
 }
 
 struct TableState {
@@ -903,14 +1072,6 @@ fn heading_level_to_u8(level: HeadingLevel) -> u8 {
         HeadingLevel::H5 => 5,
         HeadingLevel::H6 => 6,
     }
-}
-
-/// `<br>` / `<br/>` / `<br />` （大文字小文字を問わない）かどうかを判定する
-fn is_br_tag(html: &str) -> bool {
-    matches!(
-        html.trim().to_ascii_lowercase().as_str(),
-        "<br>" | "<br/>" | "<br />"
-    )
 }
 
 fn as_single_plain_text(inlines: &[Inline]) -> Option<&str> {
@@ -2967,9 +3128,16 @@ mod structure_tests {
     }
 
     #[test]
-    fn html_blocks_and_comments_are_dropped_without_breaking_structure() {
+    fn html_blocks_and_comments_do_not_break_structure() {
+        // `<div>` は段落として読み、コメントは出力しない
         let doc = parse_document("<div>HTML</div>\n\n<!-- メモ -->\n\n- a\n- b\n");
-        let (_, _, items) = only_list(&doc);
+        assert_eq!(doc.blocks.len(), 2, "{:?}", doc.blocks);
+        assert!(
+            matches!(&doc.blocks[0], Block::Paragraph { content, .. } if content == &vec![text("HTML")])
+        );
+        let Block::List { items, .. } = &doc.blocks[1] else {
+            panic!("list expected")
+        };
         assert_eq!(items.len(), 2);
     }
 
@@ -3000,5 +3168,126 @@ mod structure_tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    // ---- HTMLタグ（html_input）----
+
+    fn html_first_paragraph(src: &str) -> Vec<Inline> {
+        match parse_document(src).blocks.into_iter().next() {
+            Some(Block::Paragraph { content, .. }) => content,
+            other => panic!("expected paragraph, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inline_html_sup_sub_and_span() {
+        let content = html_first_paragraph(
+            "H<sub>2</sub>O と 10<sup>3</sup>、<span style=\"color: red\">赤</span>\n",
+        );
+        assert_eq!(
+            content,
+            vec![
+                text("H"),
+                Inline::Subscript(vec![text("2")]),
+                text("O と 10"),
+                Inline::Superscript(vec![text("3")]),
+                text("、"),
+                Inline::Styled {
+                    content: vec![text("赤")],
+                    style: InlineStyle {
+                        color: Some("#c5221f".into()),
+                        ..InlineStyle::default()
+                    },
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_html_nests_with_markdown_and_ruby() {
+        let content = html_first_paragraph(
+            "<u>**太字**の下線</u>と<ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>\n",
+        );
+        assert_eq!(
+            content,
+            vec![
+                Inline::Styled {
+                    content: vec![Inline::Strong(vec![text("太字")]), text("の下線")],
+                    style: InlineStyle {
+                        underline: true,
+                        ..InlineStyle::default()
+                    },
+                },
+                text("と"),
+                Inline::Ruby {
+                    base: "漢字".into(),
+                    text: "かんじ".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn unclosed_inline_html_closes_at_paragraph_end() {
+        let content = html_first_paragraph("前 <mark>強調したまま\n");
+        assert!(matches!(&content[1], Inline::Styled { style, .. } if style.bg.is_some()));
+    }
+
+    #[test]
+    fn html_div_wraps_markdown_blocks() {
+        let doc = parse_document(
+            "<div align=\"right\">\n\n**右寄せ**の段落\n\n# 見出し\n\n</div>\n\n後の段落\n",
+        );
+        assert_eq!(doc.blocks.len(), 3, "{:?}", doc.blocks);
+        assert!(
+            matches!(&doc.blocks[0], Block::Paragraph { attrs, .. } if attrs.align == Some(Alignment::Right))
+        );
+        assert!(
+            matches!(&doc.blocks[1], Block::Heading { attrs, .. } if attrs.align == Some(Alignment::Right))
+        );
+        assert!(matches!(&doc.blocks[2], Block::Paragraph { attrs, .. } if attrs.align.is_none()));
+    }
+
+    #[test]
+    fn self_contained_html_block_and_page_break() {
+        let doc = parse_document(
+            "<p align=\"center\">中央の<b>文字</b></p>\n\n<div style=\"page-break-before: always\"></div>\n\n次のページ\n",
+        );
+        assert!(
+            matches!(&doc.blocks[0], Block::Paragraph { attrs, .. } if attrs.align == Some(Alignment::Center))
+        );
+        assert!(matches!(doc.blocks[1], Block::PageBreak));
+        assert!(matches!(doc.blocks[2], Block::Paragraph { .. }));
+    }
+
+    #[test]
+    fn html_blockquote_container_becomes_quote() {
+        let doc = parse_document("<blockquote>\n\n引用の中身\n\n</blockquote>\n");
+        assert!(matches!(&doc.blocks[0], Block::BlockQuote { blocks, .. } if blocks.len() == 1));
+    }
+
+    #[test]
+    fn details_summary_is_expanded() {
+        let doc = parse_document("<details>\n<summary>詳細</summary>\n\n中身\n\n</details>\n");
+        assert_eq!(doc.blocks.len(), 2, "{:?}", doc.blocks);
+        assert_eq!(
+            doc.blocks[0],
+            Block::Paragraph {
+                content: vec![Inline::Strong(vec![text("詳細")])],
+                attrs: BlockAttributes {
+                    source_line: Some(1),
+                    ..BlockAttributes::default()
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn br_in_table_cell_still_breaks() {
+        let doc = parse_document("| a |\n| - |\n| 1<br>2 |\n");
+        let Block::Table { rows, .. } = &doc.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(rows[0][0], vec![text("1"), Inline::HardBreak, text("2")]);
     }
 }

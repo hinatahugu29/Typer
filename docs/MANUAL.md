@@ -585,7 +585,46 @@ $$
 
 ### 9.19 HTMLタグについて
 
-改行の `<br>` 以外のHTMLタグ（`<div>` `<span>` など）は出力されません。タグで囲んだ文中の文字はそのまま残りますが、行頭から書いたHTMLのかたまりは丸ごと出力されません。`<!-- メモ -->` のようなコメントも出力されないので、原稿内のメモ書きに使えます。
+GitHubなどで書かれた原稿をそのまま持ち込めるよう、よく使うHTMLタグと `style="..."` の指定を読み取り、**PDF・HTML・Wordの3形式で同じ見た目**に変換します。HTMLをそのまま出力に埋め込むわけではありません。
+
+**文中で使えるタグ**
+
+| 書き方 | 効果 |
+| :--- | :--- |
+| `<b>` `<strong>` / `<i>` `<em>` / `<s>` `<del>` | 太字 / 斜体 / 取り消し線 |
+| `<u>` `<ins>` / `<mark>` | 下線 / 黄色の蛍光ペン |
+| `<sup>` / `<sub>` | 上付き（`10<sup>3</sup>`）/ 下付き（`H<sub>2</sub>O`） |
+| `<ruby>漢字<rt>かんじ</rt></ruby>` | ルビ（`<rp>` は省かれます。Wordでは本来のルビ機能になります） |
+| `<span style="...">` / `<font color size face>` | 色・サイズ・背景色・フォントなど（下の表） |
+| `<small>` / `<big>` | 少し小さく / 大きく |
+| `<code>` `<kbd>` | コード表記 |
+| `<a href="...">` / `<img src alt width>` | リンク / 画像（`width="200"` はピクセル） |
+| `<br>` | 改行（表のセル内でも使えます） |
+
+**行頭から書くブロックのタグ**
+
+| 書き方 | 効果 |
+| :--- | :--- |
+| `<p>` `<div>` `<center>` の `align="center"` と `style` | 配置・行間・文字サイズ・色・幅・インデント |
+| `<h1>`〜`<h6>` / `<blockquote>` / `<hr>` / `<pre>` | 見出し / 引用 / 罫線 / コード |
+| `<ul>` `<ol start>` `<li>` / `<dl>` `<dt>` `<dd>` | リスト / 用語と説明 |
+| `<table>` `<tr>` `<th>` `<td>`（`colspan` / `rowspan`） | 表（セル結合も可。1行目が見出し行になります） |
+| `<details>` `<summary>` | 折りたたまず、見出し（太字）と中身を表示 |
+| `<div style="page-break-before: always"></div>` | 改ページ |
+
+**使える `style` の指定**：`color` / `background-color` / `font-size` / `font-family` / `font-weight` / `font-style` / `text-decoration` / `vertical-align`（文字）、`text-align` / `line-height` / `width` / `margin-left` / `margin-right`（段落）。`px` は自動でptに換算します。
+
+```markdown
+<div align="center">
+
+**この範囲はMarkdownのまま中央寄せ**
+
+</div>
+```
+
+> ⚠ Markdownの決まりで、**ブロックのタグの中身は、空行で区切らないとMarkdownとして読まれません**（`**太字**` がそのまま表示されます）。上の例のように、開始タグと終了タグの前後に空行を入れてください。GitHubと同じ挙動です。
+
+対応していないタグ（`<marquee>` など）や `class`、`display: flex` のような指定は効かず、中の文字だけが表示されます。`<script>` `<iframe>` `<video>` などは中身ごと省かれます。いずれも「書き方の確認」に警告として表示されます。`<!-- メモ -->` のようなコメントは出力されないので、原稿内のメモ書きに使えます。
 
 ---
 

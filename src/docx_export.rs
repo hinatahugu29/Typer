@@ -997,6 +997,10 @@ struct RunStyle {
     size_half_pt: Option<u32>,
     /// 文字の背景色（`[文字]{bg: ...}`。16進6桁）
     bg: Option<String>,
+    /// フォント名（HTMLの `font-family`）
+    font: Option<String>,
+    /// 上付き・下付き（`superscript` / `subscript`）
+    vert_align: Option<&'static str>,
 }
 
 enum RunItem {
@@ -1034,6 +1038,11 @@ fn runs_xml(items: Vec<RunItem>) -> String {
                 out.push_str("<w:r><w:rPr>");
                 if style.monospace {
                     out.push_str("<w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\"/>");
+                } else if let Some(font) = &style.font {
+                    let f = xml_escape(font);
+                    out.push_str(&format!(
+                        "<w:rFonts w:ascii=\"{f}\" w:hAnsi=\"{f}\" w:eastAsia=\"{f}\"/>"
+                    ));
                 }
                 if style.bold {
                     out.push_str("<w:b/>");
@@ -1058,6 +1067,9 @@ fn runs_xml(items: Vec<RunItem>) -> String {
                         "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{}\"/>",
                         sanitize_hex(bg)
                     ));
+                }
+                if let Some(v) = style.vert_align {
+                    out.push_str(&format!("<w:vertAlign w:val=\"{v}\"/>"));
                 }
                 out.push_str("</w:rPr><w:t xml:space=\"preserve\">");
                 out.push_str(&xml_escape(&text));
@@ -1108,6 +1120,28 @@ fn collect_runs(
                 let mut s = style.clone();
                 s.strikethrough = true;
                 collect_runs(c, s, base_dir, images, out);
+            }
+            Inline::Superscript(c) | Inline::Subscript(c) => {
+                let mut s = style.clone();
+                s.vert_align = Some(if matches!(inline, Inline::Superscript(_)) {
+                    "superscript"
+                } else {
+                    "subscript"
+                });
+                collect_runs(c, s, base_dir, images, out);
+            }
+            Inline::Ruby { base, text } => {
+                // Word本来のルビ（w:ruby）。振り仮名は親文字の半分の大きさにする
+                let base_half_pt = style.size_half_pt.unwrap_or(21);
+                let mut rt_style = style.clone();
+                rt_style.size_half_pt = Some((base_half_pt / 2).max(2));
+                let rt = runs_xml(vec![RunItem::Text(text.clone(), rt_style)]);
+                let rb = runs_xml(vec![RunItem::Text(base.clone(), style.clone())]);
+                out.push(RunItem::Drawing(format!(
+                    "<w:r><w:ruby><w:rubyPr><w:rubyAlign w:val=\"distributeSpace\"/><w:hps w:val=\"{}\"/><w:hpsRaise w:val=\"{}\"/><w:hpsBaseText w:val=\"{base_half_pt}\"/><w:lid w:val=\"ja-JP\"/></w:rubyPr><w:rt>{rt}</w:rt><w:rubyBase>{rb}</w:rubyBase></w:ruby></w:r>",
+                    (base_half_pt / 2).max(2),
+                    base_half_pt,
+                )));
             }
             Inline::Styled { content, style: st } => {
                 let mut s = style.clone();
@@ -1258,6 +1292,9 @@ fn apply_inline_style(target: &mut RunStyle, style: &InlineStyle) {
     // 網かけ（w:shd）で表す
     if let Some(bg) = &style.bg {
         target.bg = Some(sanitize_hex(bg));
+    }
+    if let Some(font) = &style.font {
+        target.font = Some(font.clone());
     }
 }
 
@@ -1780,6 +1817,26 @@ mod tests {
             roxmltree::Document::parse(&contents)
                 .unwrap_or_else(|e| panic!("{part} should be well-formed XML: {e}"));
         }
+    }
+
+    #[test]
+    fn html_tags_become_word_run_properties() {
+        let doc = parse_document(
+            "H<sub>2</sub>O 10<sup>3</sup> <ruby>漢字<rt>かんじ</rt></ruby> <span style=\"font-family: Meiryo; background-color: #ffeeaa\">文字</span>\n",
+        );
+        let bytes = generate_docx_bytes_with_base(&doc, None).expect("docx generation");
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut file = archive.by_name("word/document.xml").unwrap();
+        let mut xml = String::new();
+        std::io::Read::read_to_string(&mut file, &mut xml).unwrap();
+        roxmltree::Document::parse(&xml).expect("document.xml should be well-formed");
+        assert!(xml.contains("<w:vertAlign w:val=\"subscript\"/>"));
+        assert!(xml.contains("<w:vertAlign w:val=\"superscript\"/>"));
+        assert!(xml.contains("<w:ruby>") && xml.contains(">かんじ</w:t>"));
+        assert!(xml.contains("w:eastAsia=\"Meiryo\""));
+        // rPr の子要素の順序（shd の後に vertAlign）を守る
+        let run = xml.split("<w:r>").find(|r| r.contains(">2</w:t>")).unwrap();
+        assert!(run.find("<w:vertAlign").is_some());
     }
 
     /// 1x1透過PNGの最小バイト列（テスト用フィクスチャ）
