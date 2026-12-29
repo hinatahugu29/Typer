@@ -818,6 +818,19 @@ mod tests {
     }
 
     #[test]
+    fn test_colored_headings_compile() {
+        // 見出しの色は state 経由で show heading の既定色より優先させる
+        let doc = parse_document(
+            "{color: #188038}\n# 緑の見出し\n\n## 既定色\n\n{color: red}\n### 赤\n\n#### 4段目\n",
+        );
+        let code = generate_typst_source(&doc);
+        assert!(code.contains("state(\"typer-heading-fill\", none).update(rgb(\"#188038\"))"));
+        TypstEngine::new()
+            .export_pdf(&code)
+            .expect("色付きの見出しはコンパイルできるはず");
+    }
+
+    #[test]
     fn test_pdf_document_title_with_quotes_and_backslash_compiles() {
         let doc = parse_document("---\ntitle: 報告 \"案\" C:\\temp\n---\n\n本文\n");
         let code = generate_typst_source(&doc);

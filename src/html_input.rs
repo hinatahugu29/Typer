@@ -1875,4 +1875,30 @@ mod tests {
         assert!(m[0].contains("省かれます"), "{m:?}");
         assert!(lint_html_line("比較 a < b と <https://example.com>").is_empty());
     }
+
+    /// `docs/html-check/sample.md` を3形式で書き出す（目で確かめる用）。
+    /// `$env:TYPER_EXPORT_DIR = "出力先"; cargo test export_html_check_sample -- --ignored`
+    #[test]
+    #[ignore]
+    fn export_html_check_sample() {
+        let out_dir = std::path::PathBuf::from(
+            std::env::var("TYPER_EXPORT_DIR").expect("set TYPER_EXPORT_DIR"),
+        );
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/html-check");
+        let src = std::fs::read_to_string(base.join("sample.md")).unwrap();
+        for w in crate::lint::lint_markdown(&src) {
+            println!("warning line {}: {}", w.line, w.message);
+        }
+        let doc = crate::parser::parse_document(&src);
+        let docx = crate::docx_export::generate_docx_bytes_with_base(&doc, Some(&base)).unwrap();
+        std::fs::write(out_dir.join("sample.docx"), docx).unwrap();
+        let html = crate::html_export::generate_html_with_base(&doc, Some(&base));
+        std::fs::write(out_dir.join("sample.html"), html).unwrap();
+        let code = crate::typst_gen::generate_typst_source_with_base(&doc, Some(&base));
+        let pdf = crate::typst_engine::TypstEngine::new()
+            .export_pdf(&code)
+            .unwrap();
+        std::fs::write(out_dir.join("sample.pdf"), pdf).unwrap();
+    }
 }
